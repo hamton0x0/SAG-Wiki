@@ -1,0 +1,161 @@
+name: Sync fork with upstream
+
+# Fast-forward or merge Zleap-AI/SAG-Wiki main into this fork's main.
+# The schedule runs only after this file is on the default branch, and only
+# once a repository admin enables Actions. Scheduled workflows on a public
+# fork stay disabled until then.
+#
+# GITHUB_TOKEN cannot create or update files under .github/workflows: GitHub
+# does not grant that token the workflows permission, and a permissions: block
+# cannot add it. When UPSTREAM_SYNC_TOKEN is set, the push uses that token so
+# upstream workflow-file changes can be synced. Without it, a sync that would
+# touch .github/workflows fails before pushing and leaves main where it was.
+#
+# UPSTREAM_SYNC_TOKEN must be a fine-grained PAT for this repository only,
+# with Contents and Workflows set to Read and write. A classic PAT needs the
+# public_repo (or repo) scope and the workflow scope. Do not use a deploy key
+# for this workflow.
+on:
+  schedule:
+    # 03:17 UTC daily, offset from the top of the hour.
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-fork-with-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository != 'Zleap-AI/SAG-Wiki'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout fork main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: false
+          persist-credentials: false
+
+      - name: Merge upstream main without overwriting fork commits
+        env:
+          SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+          FALLBACK_TOKEN: ${{ github.token }}
+          UPSTREAM_URL: https://github.com/Zleap-AI/SAG-Wiki.git
+          UPSTREAM_BRANCH: main
+          FORK_BRANCH: main
+          GIT_TERMINAL_PROMPT: '0'
+          GIT_PAGER: cat
+        run: |
+          set -euo pipefail
+
+          : "${UPSTREAM_URL:?}"
+          : "${UPSTREAM_BRANCH:?}"
+          : "${FORK_BRANCH:?}"
+
+          note() {
+            printf '%s\n' "$1"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              printf '%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          }
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Fetch only the upstream branch. --no-tags disables automatic tag following.
+          git fetch --no-tags "$UPSTREAM_URL" "refs/heads/${UPSTREAM_BRANCH}"
+          UPSTREAM_SHA=$(git rev-parse FETCH_HEAD)
+          LOCAL_SHA=$(git rev-parse HEAD)
+
+          note "fork ${FORK_BRANCH}: ${LOCAL_SHA}"
+          note "upstream ${UPSTREAM_BRANCH}: ${UPSTREAM_SHA}"
+
+          if [ "$UPSTREAM_SHA" = "$LOCAL_SHA" ]; then
+            note "Already up to date. Nothing to push."
+            exit 0
+          fi
+
+          if git merge-base --is-ancestor "$UPSTREAM_SHA" "$LOCAL_SHA"; then
+            note "Fork main already contains upstream main. Nothing to push."
+            exit 0
+          fi
+
+          if git merge-base --is-ancestor "$LOCAL_SHA" "$UPSTREAM_SHA"; then
+            git merge --ff-only "$UPSTREAM_SHA"
+            note "Fast-forwarded fork main to ${UPSTREAM_SHA}."
+          else
+            note "Fork and upstream have diverged. Merging without rewriting local commits."
+            if ! git merge --no-ff --no-commit "$UPSTREAM_SHA"; then
+              note "Merge conflict with upstream ${UPSTREAM_SHA}. ${FORK_BRANCH} was not changed."
+              git diff --name-only --diff-filter=U || true
+              git merge --abort || true
+              if [ "$(git rev-parse HEAD)" != "$LOCAL_SHA" ]; then
+                echo "::error::Conflict abort did not restore the previous fork main. Refusing to push."
+                exit 1
+              fi
+              echo "::error::Merge conflict with upstream. ${FORK_BRANCH} was not changed, and no force push was attempted."
+              exit 1
+            fi
+            if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
+              git diff --name-only --diff-filter=U || true
+              git merge --abort || true
+              echo "::error::Merge left unmerged paths. ${FORK_BRANCH} was not changed."
+              exit 1
+            fi
+            git commit -m "Merge upstream Zleap-AI/SAG-Wiki main ${UPSTREAM_SHA} into fork main"
+            note "Merge commit created. Fork-only commits were kept."
+          fi
+
+          if ! git merge-base --is-ancestor "$LOCAL_SHA" HEAD; then
+            echo "::error::Refusing to push because the result would rewrite fork main."
+            exit 1
+          fi
+          if [ -f .git/MERGE_HEAD ]; then
+            echo "::error::Merge still in progress. Refusing to push."
+            exit 1
+          fi
+
+          token="${SYNC_TOKEN:-}"
+          auth_mode="UPSTREAM_SYNC_TOKEN"
+          if [ -z "$token" ]; then
+            token="${FALLBACK_TOKEN:-}"
+            auth_mode="GITHUB_TOKEN"
+          fi
+          if [ -z "$token" ]; then
+            echo "::error::No push token is available. ${FORK_BRANCH} was not changed."
+            exit 1
+          fi
+
+          if [ "$auth_mode" = "GITHUB_TOKEN" ]; then
+            workflow_changes="$(
+              {
+                git diff --name-only "${LOCAL_SHA}" HEAD -- .github/workflows
+                git log --name-only --pretty=format: "${LOCAL_SHA}..HEAD" -- .github/workflows
+              } | sed '/^$/d' | sort -u
+            )"
+            if [ -n "$workflow_changes" ]; then
+              printf '%s\n' "$workflow_changes"
+              echo "::error::This sync updates .github/workflows, and GITHUB_TOKEN cannot push workflow files. GitHub does not grant GITHUB_TOKEN the workflows permission. Add the ${GITHUB_REPOSITORY:-repository} secret UPSTREAM_SYNC_TOKEN: a fine-grained PAT limited to this repository, with Contents and Workflows set to Read and write. ${FORK_BRANCH} was not changed. 需要添加 UPSTREAM_SYNC_TOKEN 后重新运行；main 没有被修改。"
+              exit 1
+            fi
+          fi
+
+          cleanup_auth() {
+            git config --local --unset-all "http.https://github.com/.extraheader" || true
+          }
+          trap cleanup_auth EXIT
+          git config --local "http.https://github.com/.extraheader" "AUTHORIZATION: bearer ${token}"
+
+          note "Pushing ${FORK_BRANCH} with ${auth_mode}. No force and no tags."
+          if ! git push --no-follow-tags origin "HEAD:${FORK_BRANCH}"; then
+            echo "::error::Push was rejected, so ${FORK_BRANCH} was not changed. The push was not forced. If GitHub rejected a workflow-file update, UPSTREAM_SYNC_TOKEN needs Workflows write access."
+            exit 1
+          fi
+
+          note "Updated ${FORK_BRANCH} to $(git rev-parse --short HEAD)."
